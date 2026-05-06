@@ -138,6 +138,18 @@ function injectAdapter(harness: Harness, adapter: PlatformAdapter): void {
   state.gateway.registerAdapter(adapter)
 }
 
+/**
+ * Look up the full binding records (with config) for a session by reaching
+ * into the registry's private workspace map. The public `getBindings` API
+ * returns `MessagingBindingInfo` which intentionally omits `config`.
+ */
+function bindingsForSession(harness: Harness, sessionId: string) {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const state = (harness.registry as any).workspaces.get(harness.workspaceId)
+  if (!state) throw new Error('workspace state missing')
+  return state.gateway.getBindingStore().findBySession(sessionId)
+}
+
 describe('MessagingGatewayRegistry.bindAutomationSession', () => {
   it('returns invalid-name for empty / whitespace / overlong topic names', async () => {
     const h = makeRegistry()
@@ -251,6 +263,64 @@ describe('MessagingGatewayRegistry.bindAutomationSession', () => {
     expect(binding.platform).toBe('telegram')
     expect(binding.channelId).toBe('-100777')
     expect(binding.threadId).toBe(100)
+  })
+
+  it('applies the supplied responseMode to the resulting binding config', async () => {
+    const h = makeRegistry()
+    await pairSupergroup(h, '-100777', 'My SG')
+    const { adapter } = makeFakeTelegramAdapter()
+    injectAdapter(h, adapter)
+
+    const result = await h.registry.bindAutomationSession({
+      workspaceId: h.workspaceId,
+      sessionId: 'sess-quiet',
+      topicName: 'Rentals',
+      responseMode: 'final_only',
+    })
+    expect(result.ok).toBe(true)
+
+    const stored = bindingsForSession(h, 'sess-quiet')
+    expect(stored.length).toBe(1)
+    expect(stored[0]!.config.responseMode).toBe('final_only')
+  })
+
+  it('applies showToolActivity to the resulting binding config', async () => {
+    const h = makeRegistry()
+    await pairSupergroup(h, '-100777', 'My SG')
+    const { adapter } = makeFakeTelegramAdapter()
+    injectAdapter(h, adapter)
+
+    const result = await h.registry.bindAutomationSession({
+      workspaceId: h.workspaceId,
+      sessionId: 'sess-tool',
+      topicName: 'Tools',
+      showToolActivity: true,
+    })
+    expect(result.ok).toBe(true)
+
+    const stored = bindingsForSession(h, 'sess-tool')
+    expect(stored.length).toBe(1)
+    expect(stored[0]!.config.showToolActivity).toBe(true)
+  })
+
+  it('keeps default config when responseMode and showToolActivity are omitted', async () => {
+    const h = makeRegistry()
+    await pairSupergroup(h, '-100777', 'My SG')
+    const { adapter } = makeFakeTelegramAdapter()
+    injectAdapter(h, adapter)
+
+    const result = await h.registry.bindAutomationSession({
+      workspaceId: h.workspaceId,
+      sessionId: 'sess-default',
+      topicName: 'Default',
+    })
+    expect(result.ok).toBe(true)
+
+    const stored = bindingsForSession(h, 'sess-default')
+    expect(stored.length).toBe(1)
+    // Telegram default is 'progress' per DEFAULT_BINDING_CONFIG.
+    expect(stored[0]!.config.responseMode).toBe('progress')
+    expect(stored[0]!.config.showToolActivity).toBe(false)
   })
 })
 

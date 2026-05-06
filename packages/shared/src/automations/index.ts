@@ -42,6 +42,7 @@ export type {
   StateCondition,
   LogicalCondition,
   AutomationCondition,
+  AutomationResponseMode,
 } from './types.ts';
 
 export { APP_EVENTS, AGENT_EVENTS } from './types.ts';

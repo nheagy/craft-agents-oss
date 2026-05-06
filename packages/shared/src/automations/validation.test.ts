@@ -125,6 +125,57 @@ describe('validation', () => {
       expect(action).toMatchObject({ thinkingLevel: 'medium' });
     });
 
+    it('should accept matchers with responseMode and showToolActivity', () => {
+      const config = {
+        automations: {
+          SchedulerTick: [{
+            cron: '0 6,11,16,21 * * *',
+            timezone: 'America/Vancouver',
+            responseMode: 'final_only',
+            showToolActivity: false,
+            actions: [{ type: 'prompt', prompt: 'Check rentals' }],
+          }],
+        },
+      };
+      const result = validateAutomationsConfig(config);
+      expect(result.valid).toBe(true);
+      const matcher = result.config?.automations.SchedulerTick?.[0];
+      expect(matcher).toMatchObject({
+        responseMode: 'final_only',
+        showToolActivity: false,
+      });
+    });
+
+    it('should reject matchers with invalid responseMode values', () => {
+      const config = {
+        automations: {
+          SchedulerTick: [{
+            cron: '0 * * * *',
+            responseMode: 'whisper',
+            actions: [{ type: 'prompt', prompt: 'echo' }],
+          }],
+        },
+      };
+      const result = validateAutomationsConfig(config);
+      expect(result.valid).toBe(false);
+    });
+
+    it('should accept matchers without responseMode or showToolActivity (backward compat)', () => {
+      const config = {
+        automations: {
+          SchedulerTick: [{
+            cron: '0 * * * *',
+            actions: [{ type: 'prompt', prompt: 'echo' }],
+          }],
+        },
+      };
+      const result = validateAutomationsConfig(config);
+      expect(result.valid).toBe(true);
+      const matcher = result.config?.automations.SchedulerTick?.[0];
+      expect(matcher?.responseMode).toBeUndefined();
+      expect(matcher?.showToolActivity).toBeUndefined();
+    });
+
     it('should accept prompt actions without thinkingLevel (backward compat)', () => {
       const config = {
         automations: {

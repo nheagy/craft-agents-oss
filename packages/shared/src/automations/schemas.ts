@@ -150,6 +150,15 @@ export const AutomationMatcherSchema = z.object({
   // Telegram forum-topic name (1–128 chars). Silently ignored at runtime when
   // no supergroup is paired or the Telegram adapter is not connected.
   telegramTopic: z.string().min(1).max(128).optional(),
+  // Outbound rendering mode for messages from sessions spawned by this
+  // matcher. When omitted, the messaging-gateway's per-platform default
+  // applies (currently `progress`). Useful on cron automations to opt into
+  // `final_only` so scheduled jobs deliver one message instead of an evolving
+  // progress bubble.
+  responseMode: z.enum(['streaming', 'progress', 'final_only']).optional(),
+  // Show compact tool-use indicators (e.g. "🔧 Bash…") in the rendered
+  // output. Default false; ignored unless `responseMode` is `streaming`.
+  showToolActivity: z.boolean().optional(),
   actions: z.array(ActionDefinitionSchema).min(1, 'At least one action required'),
 });
 

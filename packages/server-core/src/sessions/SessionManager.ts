@@ -93,7 +93,7 @@ import { listLabels, loadLabelConfig } from '@craft-agent/shared/labels/storage'
 import { extractLabelId, resolveSessionLabels } from '@craft-agent/shared/labels'
 import { ensureLabelsExist } from '@craft-agent/shared/labels/crud'
 import { loadStatusConfig } from '@craft-agent/shared/statuses/storage'
-import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot } from '@craft-agent/shared/automations'
+import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot, type AutomationResponseMode } from '@craft-agent/shared/automations'
 
 // Import from server-core domain utilities
 import { sanitizeForTitle, shouldActivateBrowserOverlay, normalizeBrowserToolName, rollbackFailedBranchCreation, releaseBrowserOwnershipOnForcedStop } from '@craft-agent/server-core/domain'
@@ -1040,6 +1040,8 @@ export class SessionManager implements ISessionManager {
     workspaceId: string
     sessionId: string
     topicName: string
+    responseMode?: AutomationResponseMode
+    showToolActivity?: boolean
   }) => Promise<void>
 
   /**
@@ -1069,7 +1071,13 @@ export class SessionManager implements ISessionManager {
    * package (avoids a package-level circular dependency).
    */
   setAutomationBinder(
-    fn: (input: { workspaceId: string; sessionId: string; topicName: string }) => Promise<void>,
+    fn: (input: {
+      workspaceId: string
+      sessionId: string
+      topicName: string
+      responseMode?: AutomationResponseMode
+      showToolActivity?: boolean
+    }) => Promise<void>,
   ): void {
     this.automationBinder = fn
   }
@@ -1380,6 +1388,8 @@ export class SessionManager implements ISessionManager {
                 thinkingLevel: pending.thinkingLevel,
                 automationName: pending.automationName,
                 telegramTopic: pending.telegramTopic,
+                responseMode: pending.responseMode,
+                showToolActivity: pending.showToolActivity,
               })
             )
           )
@@ -6834,6 +6844,8 @@ export class SessionManager implements ISessionManager {
       thinkingLevel,
       automationName,
       telegramTopic,
+      responseMode,
+      showToolActivity,
     } = input
 
     // Warn if llmConnection was specified but doesn't resolve
@@ -6890,6 +6902,8 @@ export class SessionManager implements ISessionManager {
           workspaceId,
           sessionId: session.id,
           topicName: telegramTopic.trim(),
+          responseMode,
+          showToolActivity,
         })
       } catch (err) {
         sessionLog.warn('[Automations] automation binder threw', {

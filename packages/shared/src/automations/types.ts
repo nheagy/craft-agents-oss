@@ -179,8 +179,36 @@ export interface AutomationMatcher {
    *   - The bot lacks "Manage Topics" permission in the supergroup
    */
   telegramTopic?: string;
+  /**
+   * Outbound rendering mode applied to messages from the spawned session.
+   * - `streaming` — legacy mode, sends every text/tool delta as edits.
+   * - `progress` — single evolving message per run (current default).
+   * - `final_only` — silent until completion, one message at the end.
+   *
+   * When omitted, the messaging-gateway's per-platform default applies.
+   * Most useful on cron automations that should deliver only the LLM's
+   * final message rather than narrating intermediate steps.
+   */
+  responseMode?: AutomationResponseMode;
+  /**
+   * Whether the rendered output should display compact tool-use indicators
+   * (e.g. "🔧 Bash…"). Default false. Ignored unless `responseMode` is
+   * `streaming`; `progress` always shows them in the evolving bubble and
+   * `final_only` never does.
+   */
+  showToolActivity?: boolean;
   actions: AutomationAction[];
 }
+
+/**
+ * Outbound rendering mode for automation-spawned sessions.
+ *
+ * Mirrored as a string-literal union here (rather than imported from
+ * `@craft-agent/messaging-gateway`) so this package stays independent of
+ * the messaging layer. Keep the values in sync with
+ * `messaging-gateway`'s `ResponseMode`.
+ */
+export type AutomationResponseMode = 'streaming' | 'progress' | 'final_only';
 
 export interface AutomationsConfig {
   automations: Partial<Record<AutomationEvent, AutomationMatcher[]>>;
@@ -258,6 +286,10 @@ export interface PendingPrompt {
   thinkingLevel?: ThinkingLevel;
   /** Forum-topic name to bind the new session to (Telegram supergroup, when paired). */
   telegramTopic?: string;
+  /** Outbound rendering mode for the binding created when `telegramTopic` resolves. */
+  responseMode?: AutomationResponseMode;
+  /** Whether the binding should show compact tool-use indicators. */
+  showToolActivity?: boolean;
 }
 
 export interface AutomationResult {

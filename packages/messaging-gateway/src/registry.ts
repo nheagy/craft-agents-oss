@@ -34,10 +34,12 @@ import { TopicRegistry } from './topic-registry'
 import type { SessionEvent } from './renderer'
 import type { EventSinkFn } from './event-fanout'
 import type {
+  BindingConfig,
   ChannelBinding,
   MessagingLogger,
   MessagingPlatformRuntimeInfo,
   PlatformType,
+  ResponseMode,
 } from './types'
 
 const consoleLogger: MessagingLogger = {
@@ -514,6 +516,8 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
     workspaceId: string
     sessionId: string
     topicName: string
+    responseMode?: ResponseMode
+    showToolActivity?: boolean
   }): Promise<
     | { ok: true; chatId: string; threadId: number; reused: boolean }
     | {
@@ -543,13 +547,21 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
         createTopic: (name) => adapter.createForumTopic(supergroup.chatId, name),
       })
 
+      // Build a Partial<BindingConfig> from automation-supplied overrides.
+      // `bind()` → `normalizeBindingConfig()` merges with platform defaults,
+      // so omitted fields preserve current behavior.
+      const configOverride: Partial<BindingConfig> = {}
+      if (args.responseMode !== undefined) configOverride.responseMode = args.responseMode
+      if (args.showToolActivity !== undefined) configOverride.showToolActivity = args.showToolActivity
+      const bindConfig = Object.keys(configOverride).length > 0 ? configOverride : undefined
+
       state.gateway.getBindingStore().bind(
         args.workspaceId,
         args.sessionId,
         'telegram',
         entry.chatId,
         trimmed,
-        undefined,
+        bindConfig,
         entry.threadId,
       )
       this.emitBindingChanged(args.workspaceId)

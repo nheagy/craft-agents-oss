@@ -5,6 +5,8 @@
  * the concrete MessagingGatewayRegistry satisfies it at runtime.
  */
 
+import type { AutomationResponseMode } from '@craft-agent/shared/automations'
+
 export interface MessagingBindingInfo {
   id: string
   workspaceId: string
@@ -91,11 +93,17 @@ export interface IMessagingGatewayRegistry {
    * the paired supergroup (creating the topic if it doesn't exist yet).
    * Best-effort — returns a discriminated result instead of throwing so
    * callers can log + continue without blocking the session.
+   *
+   * Optional `responseMode` and `showToolActivity` are written into the
+   * binding's `BindingConfig`. When omitted, the gateway's per-platform
+   * defaults apply.
    */
   bindAutomationSession(args: {
     workspaceId: string
     sessionId: string
     topicName: string
+    responseMode?: AutomationResponseMode
+    showToolActivity?: boolean
   }): Promise<
     | { ok: true; chatId: string; threadId: number; reused: boolean }
     | {

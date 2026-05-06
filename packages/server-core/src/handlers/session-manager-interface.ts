@@ -11,6 +11,7 @@ import type { StoredAttachment, AnnotationV1 } from '@craft-agent/core/types'
 import type { PermissionMode } from '@craft-agent/shared/agent/mode-types'
 import type { ThinkingLevel } from '@craft-agent/shared/agent/thinking-levels'
 import type { AuthResult } from '@craft-agent/shared/agent'
+import type { AutomationResponseMode } from '@craft-agent/shared/automations'
 import type {
   Session,
   SessionStatus,
@@ -231,9 +232,19 @@ export interface ISessionManager {
    * the messaging package (avoids a circular package-level import).
    *
    * The callback should be best-effort: failures must not block the session.
+   *
+   * Optional `responseMode` and `showToolActivity` are forwarded into the
+   * binding's config so cron automations can opt into quieter delivery
+   * (e.g. `final_only`) without per-binding manual setup.
    */
   setAutomationBinder?(
-    fn: (input: { workspaceId: string; sessionId: string; topicName: string }) => Promise<void>,
+    fn: (input: {
+      workspaceId: string
+      sessionId: string
+      topicName: string
+      responseMode?: AutomationResponseMode
+      showToolActivity?: boolean
+    }) => Promise<void>,
   ): void
 }
 
@@ -261,4 +272,15 @@ export interface ExecutePromptAutomationInput {
    * (created on first use). Silently ignored when prerequisites aren't met.
    */
   telegramTopic?: string
+  /**
+   * Optional rendering mode applied to the binding created when
+   * `telegramTopic` resolves. Falls through to the gateway's per-platform
+   * default when omitted.
+   */
+  responseMode?: AutomationResponseMode
+  /**
+   * Optional toggle for compact tool-use indicators in the binding's
+   * rendered output. Falls through to the gateway's default when omitted.
+   */
+  showToolActivity?: boolean
 }
