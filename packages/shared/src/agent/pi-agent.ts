@@ -36,6 +36,7 @@ import { getModelById } from '../config/models.ts';
 
 // BaseAgent provides common functionality
 import { BaseAgent } from './base-agent.ts';
+import { buildPiSandboxInitPayload, extractActiveSourceContributions } from './sandbox-config.ts';
 import type { Workspace } from '../config/storage.ts';
 
 // Event adapter
@@ -469,6 +470,22 @@ export class PiAgent extends BaseAgent {
     const plansFolderPath = getSessionPlansPath(this.config.workspace.rootPath, sessionId);
     const workingDirectory = this.config.session?.workingDirectory || cwd;
 
+    // Compute sandbox init payload (shares the same write-roots / allowed-hosts
+    // logic ClaudeAgent uses, so both backends enforce the same boundary).
+    // NOTE: this is set once at subprocess spawn. Mid-session changes to
+    // sandbox state or active sources don't propagate to the running Pi
+    // subprocess; the user would need to restart the session. Documented in
+    // SANDBOX_FEATURE_STATUS.md.
+    const { paths: activeLocalSourcePaths, hosts: activeSourceHosts } =
+      extractActiveSourceContributions(this.sourceManager);
+    const sandboxPayload = buildPiSandboxInitPayload({
+      session: this.config.session,
+      workspaceRootPath: this.config.workspace.rootPath,
+      sdkCwd: cwd,
+      localSourcePaths: activeLocalSourcePaths,
+      allowedHosts: activeSourceHosts,
+    });
+
     // Send init command (flat structure matching subprocess InboundMessage type)
     this.send({
       type: 'init',
@@ -493,6 +510,8 @@ export class PiAgent extends BaseAgent {
       branchFromSdkSessionId: this.config.session?.branchFromSdkSessionId,
       branchFromSessionPath: this.config.session?.branchFromSessionPath,
       branchFromSdkTurnId: this.config.session?.branchFromSdkTurnId,
+      // OS-level sandbox config (undefined → unsandboxed; receiver no-ops)
+      sandbox: sandboxPayload,
     });
 
     // Wait for subprocess to report ready
@@ -1983,10 +2002,23 @@ export class PiAgent extends BaseAgent {
       }
 
       // For Pi, context parts go into the system prompt (not the user message).
+      // Sandbox notice — mirrors the system-prompt append Claude gets, so the
+      // agent knows the same boundaries apply regardless of which backend
+      // (OpenAI, Google, Copilot, local model) is running. Wording is
+      // intentionally identical to the Claude version for consistency, with
+      // "Claude's sandboxing" generalized.
+      const sandboxNotice = this.config.session?.sandboxed
+        ? `This session is using OS-level sandboxing:
+- Writes are limited to the working folder, session storage, the workspace \`data/\` dir, and any active local sources.
+- Network access (for Bash and HTTP-fetch tools) is limited to api.anthropic.com plus the hosts of active API and MCP-HTTP sources.
+- If the user asks to "allow a URL" or "let the agent reach a domain", treat that as a request to add an API source whose \`baseUrl\` is that URL — the host portion populates the sandbox network allow-list. If real API access isn't needed, use \`authType: 'none'\` and skip the credential dance.`
+        : '';
+
       // Unlike Claude, other LLMs behind Pi don't know to ignore inline context
       // blocks and will echo <session_state>, <sources>, etc. back in their response.
       const fullSystemPrompt = [
         systemPrompt,
+        sandboxNotice,
         ...contextParts,
       ].filter(Boolean).join('\n\n');
 

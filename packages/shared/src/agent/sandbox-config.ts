@@ -1,12 +1,18 @@
 /**
- * Sandbox configuration builder for the Claude Agent SDK.
+ * Sandbox configuration builder shared by both Claude and Pi backends.
  *
- * Maps Craft's per-session `sandboxed` flag onto the SDK's native `sandbox`
- * Options field, which uses Seatbelt on macOS and bubblewrap on Linux/WSL2 to
- * enforce filesystem and network isolation at the OS level.
+ * Maps Craft's per-session `sandboxed` flag onto OS-level isolation
+ * primitives (Seatbelt on macOS, bubblewrap on Linux/WSL2):
+ *   - ClaudeAgent calls `buildClaudeSandboxOptions` and passes the result
+ *     as `Options.sandbox` to the Claude SDK, which internally uses
+ *     @anthropic-ai/sandbox-runtime.
+ *   - PiAgent serializes the same write-roots + allowed-hosts data into
+ *     its subprocess init message; the pi-agent-server then drives
+ *     @anthropic-ai/sandbox-runtime directly via a sandbox extension.
  *
- * The Pi backend currently does not honor this — only ClaudeAgent reads the
- * output of `buildClaudeSandboxOptions` and feeds it into `query()`.
+ * Single source of truth: getSandboxWriteRoots / getSandboxAllowedHosts /
+ * extractActiveSourceContributions are reused by both agents, so the two
+ * backends can't drift on what's allowed.
  */
 
 import { join, resolve, sep } from 'node:path';
@@ -14,6 +20,37 @@ import type { Options } from '@anthropic-ai/claude-agent-sdk';
 import { getSessionPath } from '../sessions/storage.ts';
 import type { SessionConfig } from '../sessions/types.ts';
 import { normalizeBrowserToolName } from './browser-tool-names.ts';
+import type { LoadedSource } from '../sources/types.ts';
+
+/**
+ * Minimal `SourceManager`-shaped surface for source-contribution extraction.
+ * Defined inline to avoid pulling the full source-manager import into
+ * sandbox-config (callers — both ClaudeAgent and PiAgent — already hold a
+ * concrete `SourceManager`, but pi-agent.ts lives one package boundary
+ * away and re-using a duck-typed shape keeps the dep graph clean).
+ */
+export interface SourceManagerLike {
+  getAllSources(): LoadedSource[];
+  isSourceActive(slug: string): boolean;
+}
+
+/**
+ * Sandbox configuration payload sent over the pi-agent-server JSONL init
+ * message. The Pi backend can't share a TypeScript Options object with the
+ * subprocess directly (the SDK lives there), so the data is serialized.
+ * Both writeRoots and allowedHosts arrive pre-computed by the helpers in
+ * this file — the subprocess just hands them to SandboxManager.
+ */
+export interface PiSandboxInitPayload {
+  /** When false, the receiver should NOT initialize the sandbox runtime. */
+  enabled: boolean;
+  /** Mirrors Claude's `failIfUnavailable` — error rather than degrade. */
+  failIfUnavailable: boolean;
+  /** Absolute filesystem paths the agent process may write to. */
+  writeRoots: string[];
+  /** Hostnames the agent process may reach over the network. */
+  allowedHosts: string[];
+}
 
 /**
  * Inputs to derive an SDK sandbox config from a session.
@@ -75,6 +112,65 @@ export function getSandboxAllowedHosts(args: BuildClaudeSandboxArgs): string[] {
     if (normalized) hosts.add(normalized);
   }
   return [...hosts];
+}
+
+/**
+ * Iterate the session's *active* sources and return the contributions
+ * that feed the sandbox allow-lists:
+ *   - `paths`: filesystem paths from active local sources (writeable)
+ *   - `hosts`: hostnames from active API and HTTP-MCP source URLs
+ *
+ * Sources that aren't active on this session are ignored — that's the
+ * per-session opt-in signal we want for the sandbox. Stdio MCP sources
+ * have no URL and contribute nothing.
+ *
+ * Called from both backends (ClaudeAgent inline, PiAgent at spawn-time)
+ * so the two enforcement layers can't drift on what sources allow.
+ */
+export function extractActiveSourceContributions(
+  sourceManager: SourceManagerLike,
+): { paths: string[]; hosts: string[] } {
+  const paths: string[] = [];
+  const hosts: string[] = [];
+  for (const s of sourceManager.getAllSources()) {
+    if (!sourceManager.isSourceActive(s.config.slug)) continue;
+    if (s.config.type === 'local') {
+      const p = s.config.local?.path;
+      if (typeof p === 'string' && p.length > 0) paths.push(p);
+    } else if (s.config.type === 'api') {
+      const url = s.config.api?.baseUrl;
+      const host = url ? safeExtractHost(url) : null;
+      if (host) hosts.push(host);
+    } else if (s.config.type === 'mcp') {
+      // stdio MCP has no URL; only HTTP/SSE transports contribute a host.
+      const url = s.config.mcp?.url;
+      const host = url ? safeExtractHost(url) : null;
+      if (host) hosts.push(host);
+    }
+  }
+  return { paths, hosts };
+}
+
+/**
+ * Build the JSONL init payload the Pi subprocess uses to set up its
+ * sandbox runtime. Returns `undefined` when the session isn't sandboxed
+ * (caller spreads the result into the init message conditionally).
+ *
+ * Shape is intentionally simple — just the resolved data — so the
+ * subprocess doesn't need to import shared/sources/types or re-derive
+ * anything. Whatever ClaudeAgent's OS sandbox sees, PiAgent's also sees.
+ */
+export function buildPiSandboxInitPayload(
+  args: BuildClaudeSandboxArgs,
+): PiSandboxInitPayload | undefined {
+  const { session } = args;
+  if (!session?.sandboxed) return undefined;
+  return {
+    enabled: true,
+    failIfUnavailable: session.sandboxFailHard ?? true,
+    writeRoots: getSandboxWriteRoots(args),
+    allowedHosts: getSandboxAllowedHosts(args),
+  };
 }
 
 /**

@@ -77,6 +77,21 @@ import { createWebFetchTool } from './tools/web-fetch.ts';
 import { resolveSearchProvider } from './tools/search/resolve-provider.ts';
 import { createSearchTool } from './tools/search/create-search-tool.ts';
 import { allowCraftMetadataProperties, stripCraftMetadata } from './craft-metadata-schema.ts';
+import {
+  initializeSandbox,
+  isSandboxActive,
+  getSandboxedWriteRoots,
+  getSandboxedAllowedHosts,
+  createSandboxedLocalBashOperations,
+} from './sandbox-init.ts';
+import {
+  SANDBOX_GATED_TOOLS,
+  extractSandboxGatedFilePath,
+  isPathInsideAllowedRoots,
+  isSandboxNetworkGatedTool,
+  extractSandboxGatedUrl,
+  isHostAllowed,
+} from '../../shared/src/agent/sandbox-config.ts';
 import { applySystemPromptOverride } from './system-prompt-override.ts';
 
 // ============================================================
@@ -91,6 +106,18 @@ type PiCredential =
 
 /** Custom endpoint protocol — determines which streaming adapter Pi SDK uses */
 type CustomEndpointApi = 'openai-completions' | 'anthropic-messages';
+
+/**
+ * OS-level sandbox config sent at init time. When `enabled` is true, the
+ * subprocess initializes @anthropic-ai/sandbox-runtime with the supplied
+ * write-roots and allowed-hosts. See packages/shared/src/agent/sandbox-config.ts.
+ */
+interface SandboxInitPayload {
+  enabled: boolean;
+  failIfUnavailable: boolean;
+  writeRoots: string[];
+  allowedHosts: string[];
+}
 
 /** Init message from main process — configures the Pi agent server */
 interface InitMessage {
@@ -116,6 +143,7 @@ interface InitMessage {
   customEndpoint?: { api: CustomEndpointApi; supportsImages?: boolean };
   customModels?: Array<string | { id: string; contextWindow?: number; supportsImages?: boolean }>;
   piAuth?: { provider: string; credential: PiCredential };
+  sandbox?: SandboxInitPayload;
 }
 
 interface RuntimeConfigUpdateMessage {
@@ -557,9 +585,19 @@ async function ensureSession(): Promise<AgentSession> {
   //     our hooked versions take effect (permissions + large-response summarization).
   //   - Do NOT pass tool *objects* to `tools` — `allowedToolNames = new Set(options.tools)`
   //     then `.has(name)` returns false for every string lookup → zero tools active.
+  // When sandbox is active, wire SandboxManager.wrapWithSandbox into bash's
+  // operations so every executed command runs under Seatbelt/bubblewrap.
+  // The wrap applies to the entire spawned process tree — npm/curl/python
+  // launched by an agent script all inherit the same network + filesystem
+  // restrictions. Filesystem writes from Pi's *built-in* Write/Edit tools
+  // bypass the OS sandbox (they run in-process); the per-tool guard added
+  // in wrapSingleTool catches those.
+  const bashOptions = isSandboxActive()
+    ? { operations: createSandboxedLocalBashOperations() }
+    : undefined;
   const builtinDefs = [
     createReadToolDefinition(cwd),
-    createBashToolDefinition(cwd),
+    createBashToolDefinition(cwd, bashOptions),
     createEditToolDefinition(cwd),
     createWriteToolDefinition(cwd),
     createGrepToolDefinition(cwd),
@@ -756,6 +794,41 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
     // upstream Pi tool implementation always receives clean executable args,
     // even if a future pre-tool-use path returns `allow` without modification.
     inputObj = stripCraftMetadata(inputObj);
+
+    // Sandbox guard for built-in tools.
+    //
+    // The OS-level sandbox wraps bash and its subprocess tree, but Pi's
+    // built-in Write/Edit/MultiEdit/NotebookEdit tools execute in-process
+    // here and bypass Seatbelt/bubblewrap entirely. WebFetch (and any
+    // browser-style tool) does direct HTTP from this process for the
+    // same reason. Apply the same path/host checks Claude does so the
+    // two enforcement layers stay consistent.
+    if (isSandboxActive()) {
+      if (SANDBOX_GATED_TOOLS.has(sdkToolName)) {
+        const filePath = extractSandboxGatedFilePath(sdkToolName, inputObj);
+        if (filePath) {
+          const allowedRoots = getSandboxedWriteRoots();
+          if (!isPathInsideAllowedRoots(filePath, allowedRoots, cwd)) {
+            return makeErrorResult(
+              `Sandbox: writes to "${filePath}" are blocked. ` +
+              `Allowed write roots: ${[...allowedRoots].join(', ')}.`,
+            );
+          }
+        }
+      } else if (isSandboxNetworkGatedTool(sdkToolName)) {
+        const url = extractSandboxGatedUrl(sdkToolName, inputObj);
+        if (url) {
+          const allowedHosts = getSandboxedAllowedHosts();
+          if (!isHostAllowed(url, allowedHosts)) {
+            return makeErrorResult(
+              `Sandbox: network access to "${url}" is blocked. ` +
+              `Allowed hosts: ${[...allowedHosts].join(', ') || 'none'}. ` +
+              `To allow this host, add an API or MCP source for it to the workspace.`,
+            );
+          }
+        }
+      }
+    }
 
     // Execute original tool with (potentially modified) input
     const result = await originalExecute(toolCallId, inputObj, signal, onUpdate, ctx);
@@ -1226,6 +1299,15 @@ async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promi
   if (msg.piAuth?.provider === 'azure-openai-responses' && msg.baseUrl) {
     process.env.AZURE_OPENAI_BASE_URL = msg.baseUrl;
     debugLog(`Set AZURE_OPENAI_BASE_URL=${msg.baseUrl}`);
+  }
+
+  // Initialize OS-level sandbox if the main process opted in. Must happen
+  // before tool construction so the bash tool gets sandbox-wrapped
+  // operations from the moment of creation. Throws when failIfUnavailable
+  // is true and the runtime can't initialize — pi-agent-server exits
+  // rather than silently providing no protection.
+  if (msg.sandbox?.enabled) {
+    await initializeSandbox(msg.sandbox);
   }
 
   // Start callback server for call_llm (idempotent — skips if already running)

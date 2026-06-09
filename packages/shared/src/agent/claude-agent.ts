@@ -9,8 +9,8 @@ import {
   extractSandboxGatedFilePath,
   extractSandboxGatedUrl,
   isSandboxNetworkGatedTool,
-  safeExtractHost,
   SANDBOX_GATED_TOOLS,
+  extractActiveSourceContributions,
 } from './sandbox-config.ts';
 // Local type for SDK user message content blocks (text, image, document)
 // Replaces import from @anthropic-ai/sdk/resources — keeps SDK as agent-only dependency
@@ -981,24 +981,8 @@ export class ClaudeAgent extends BaseAgent {
       //   - `mcp`    → host from url joins the network allow-list (HTTP only;
       //               stdio MCP servers run as subprocesses and inherit the
       //               filesystem sandbox without a hostname)
-      const activeLocalSourcePaths: string[] = [];
-      const activeSourceHosts: string[] = [];
-      for (const s of this.sourceManager.getAllSources()) {
-        if (!this.sourceManager.isSourceActive(s.config.slug)) continue;
-        if (s.config.type === 'local') {
-          const p = s.config.local?.path;
-          if (typeof p === 'string' && p.length > 0) activeLocalSourcePaths.push(p);
-        } else if (s.config.type === 'api') {
-          const url = s.config.api?.baseUrl;
-          const host = url ? safeExtractHost(url) : null;
-          if (host) activeSourceHosts.push(host);
-        } else if (s.config.type === 'mcp') {
-          // stdio transport has no URL; only HTTP/SSE contributes a host
-          const url = s.config.mcp?.url;
-          const host = url ? safeExtractHost(url) : null;
-          if (host) activeSourceHosts.push(host);
-        }
-      }
+      const { paths: activeLocalSourcePaths, hosts: activeSourceHosts } =
+        extractActiveSourceContributions(this.sourceManager);
 
       const sandboxOptions = buildClaudeSandboxOptions({
         session: this.config.session,
@@ -1201,16 +1185,15 @@ This session is using Claude's sandboxing:
               ) {
                 const url = extractSandboxGatedUrl(input.tool_name, toolInput);
                 if (url) {
-                  const host = safeExtractHost(url);
                   const allowedHosts = getSandboxAllowedHosts({
                     session: this.config.session,
                     workspaceRootPath: this.workspaceRootPath,
                     sdkCwd: resolvedSdkCwd,
                     allowedHosts: activeSourceHosts,
                   });
-                  if (!isHostAllowed(host, allowedHosts)) {
+                  if (!isHostAllowed(url, allowedHosts)) {
                     return blockWithReason(
-                      `Sandbox: network access to "${host ?? url}" is blocked. ` +
+                      `Sandbox: network access to "${url}" is blocked. ` +
                       `Allowed hosts: ${allowedHosts.join(', ')}. ` +
                       `To allow this host, add an API or MCP source for it to the workspace.`
                     );

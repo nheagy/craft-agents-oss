@@ -318,16 +318,20 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     return connection?.defaultModel ?? ''
   }, [session?.id, session?.model, session?.llmConnection, workspaceDefaultLlmConnection, llmConnections, connectionUnavailable])
 
-  // The sandbox toggle is only meaningful for sessions that route through the
-  // Claude SDK — the Pi backend ignores the `sandboxed` flag at runtime, so
-  // showing the toggle there would be misleading. Resolve the effective
-  // connection and check its providerType.
+  // The sandbox toggle is meaningful for backends that honor the `sandboxed`
+  // flag at runtime: Claude SDK (anthropic) and Pi (pi / pi_compat — used for
+  // OpenAI, Google, Copilot, custom endpoints / local models). Each backend
+  // has its own enforcement path; both read from the same getSandboxWriteRoots
+  // / getSandboxAllowedHosts helpers so the boundary is identical.
   const sandboxToggleSupported = React.useMemo(() => {
     const connectionSlug = resolveEffectiveConnectionSlug(
       session?.llmConnection, workspaceDefaultLlmConnection, llmConnections
     )
     const connection = connectionSlug ? llmConnections.find(c => c.slug === connectionSlug) : null
-    return connection?.providerType === 'anthropic'
+    const providerType = connection?.providerType
+    return providerType === 'anthropic'
+      || providerType === 'pi'
+      || providerType === 'pi_compat'
   }, [session?.llmConnection, workspaceDefaultLlmConnection, llmConnections])
 
   // Working directory for this session
