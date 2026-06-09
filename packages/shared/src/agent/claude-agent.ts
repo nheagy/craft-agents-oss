@@ -43,6 +43,7 @@ import type { LLMQueryRequest, LLMQueryResult } from './llm-tool.ts';
 import { consumeLlmQueryMessages } from './claude-llm-query.ts';
 import { debug } from '../utils/debug.ts';
 import { guardLargeResult } from '../utils/large-response.ts';
+import { SourceActivationDrainController } from './source-activation-drain.ts';
 import {
   getSessionPlansDir,
   getLastPlanFilePath,
@@ -80,6 +81,9 @@ import {
   type PreToolUseCheckResult,
   BUILT_IN_TOOLS,
 } from './core/pre-tool-use.ts';
+import { getRtkPath } from './core/rtk-detector.ts';
+import { getRtkEnabled } from '../config/storage.ts';
+import type { RtkContext } from './core/rtk-rewrite.ts';
 import { type ThinkingLevel, THINKING_TO_EFFORT, getThinkingTokens, DEFAULT_THINKING_LEVEL } from './thinking-levels.ts';
 import { generateConversationSummary } from './conversation-summary.ts';
 import type { LoadedSource } from '../sources/types.ts';
@@ -228,7 +232,7 @@ export interface ClaudeAgentConfig {
   mcpPool?: McpClientPool;
   /** LLM connection slug for credential lookup in postInit(). */
   connectionSlug?: string;
-  /** Enable 1M context window for Opus 4.7. Default: true. Set false to use 200K and conserve usage limits. */
+  /** Enable 1M context window for current Opus models. Default: true. Set false to use 200K and conserve usage limits. */
   enable1MContext?: boolean;
 }
 
@@ -564,8 +568,8 @@ export class ClaudeAgent extends BaseAgent {
   public onUsageUpdate: ((update: { inputTokens: number; contextWindow?: number; cacheHitRate?: number }) => void) | null = null;
 
   constructor(config: ClaudeAgentConfig) {
-    // Resolve model: prioritize session model > config model (caller must provide via connection)
-    const model = config.session?.model ?? config.model!;
+    // Resolve model: prioritize session model > config model > current Anthropic default.
+    const model = config.session?.model ?? config.model ?? DEFAULT_MODEL;
 
     // Build BackendConfig for BaseAgent
     // Context window from registry (1M for Opus/Sonnet 4.6, 200K for others)
@@ -1146,6 +1150,13 @@ This session is using Claude's sandboxing:
 
               const toolInput = input.tool_input as Record<string, unknown>;
 
+              // Build RTK context fresh per call so toggling the preference
+              // takes effect without restart. `getRtkPath()` is cached per
+              // process; only the storage read happens each time.
+              const rtkContext: RtkContext | undefined = getRtkEnabled()
+                ? { enabled: true, path: getRtkPath(), exclude: [] }
+                : undefined;
+
               // Sandbox guard for built-in file tools.
               // The OS-level sandbox (sandbox.filesystem.allowWrite) only
               // applies to Bash and its subprocesses — the SDK's Write / Edit
@@ -1219,6 +1230,7 @@ This session is using Claude's sandboxing:
                 hasSourceActivation: !!this.onSourceActivationRequest,
                 permissionManager: this.permissionManager,
                 prerequisiteManager: this.prerequisiteManager,
+                rtkContext,
                 onDebug: (msg) => this.onDebug?.(msg),
               });
 
@@ -1536,6 +1548,12 @@ This is a branched conversation. All prior messages in this conversation are par
       let receivedAssistantContent = false;
       let suppressedSessionExpiredError = false;
       let suppressedBranchCutoffError = false;
+      // Source-activation auto-restart drain controller (#790). Captures the
+      // pending restart on the first triggering tool_result and drains sibling
+      // tool_results from the same parallel-tool batch before firing
+      // `source_activated` + `forceAbort` — otherwise the session journal
+      // ends up with orphan `tool_use` IDs that block subsequent sends.
+      const sourceActivationDrain = new SourceActivationDrainController('batch-boundary');
       try {
         for await (const message of this.currentQuery) {
           // Track if we got any text content from assistant
@@ -1571,23 +1589,15 @@ This is a branched conversation. All prior messages in this conversation are par
           for (const event of events) {
             // After source_test (or any session-scoped tool) successfully activates a
             // new source, activateSourceInSessionFn stashes a restart descriptor on the
-            // agent. Consume it here — right after the source_test tool_result has
-            // landed — so the model sees "activated" in its prior turn, then the
-            // renderer auto-resends the user's original message with a
-            // "[{slug} activated]" suffix. Same machinery as the tool-call-error path.
-            if (event.type === 'tool_result') {
-              const pendingRestart = this.consumePendingSourceActivationRestart();
-              if (pendingRestart) {
-                yield event;
-                this.onDebug?.(`source_test activated "${pendingRestart.sourceSlug}", interrupting turn for auto-retry`);
-                yield {
-                  type: 'source_activated' as const,
-                  sourceSlug: pendingRestart.sourceSlug,
-                  originalMessage: pendingRestart.userMessage,
-                };
-                this.forceAbort(AbortReason.SourceActivated);
-                return;
-              }
+            // agent. The drain controller captures the descriptor on the first
+            // triggering tool_result and short-circuits per-event handling for any
+            // sibling tool_results / synthetic background events in the same
+            // adapted batch. The fire (yield source_activated + forceAbort) happens
+            // at end-of-batch below, NOT here — see #790 for the symptoms when
+            // siblings were dropped.
+            if (sourceActivationDrain.observe(event, () => this.consumePendingSourceActivationRestart())) {
+              yield event;
+              continue;
             }
 
             // Check for tool-not-found errors on inactive sources and attempt auto-activation
@@ -1715,6 +1725,32 @@ This is a branched conversation. All prior messages in this conversation are par
             }
             yield event;
           }
+
+          // End-of-batch fire (#790): if the drain controller captured a
+          // pending source-activation restart while iterating this adapted
+          // SDK message, all sibling tool_results / interleaved synthetic
+          // events have now been yielded. Emit `source_activated` and abort.
+          const sourceActivationFire = sourceActivationDrain.shouldFireAtBoundary();
+          if (sourceActivationFire) {
+            this.onDebug?.(`source_test activated "${sourceActivationFire.sourceSlug}", drained sibling tool_results, restarting turn`);
+            yield sourceActivationFire;
+            this.forceAbort(AbortReason.SourceActivated);
+            return;
+          }
+        }
+
+        // Stream-end fallback (#790): the SDK stream ended without any batch
+        // boundary firing — defensive against the SDK closing in the same
+        // adapted batch the capture happened in. `return` is critical here —
+        // without it we fall through to flushPending + the defensive
+        // `complete` emission below, which would corrupt the auto-restart
+        // contract (renderer expects `source_activated` to be the final event).
+        const sourceActivationFireAtEnd = sourceActivationDrain.shouldFireAtBoundary();
+        if (sourceActivationFireAtEnd) {
+          this.onDebug?.(`source_test activated "${sourceActivationFireAtEnd.sourceSlug}", stream ended mid-batch, restarting turn`);
+          yield sourceActivationFireAtEnd;
+          this.forceAbort(AbortReason.SourceActivated);
+          return;
         }
 
         // Missing-UUID fallback: branch cutoff failed because resumeSessionAt target
@@ -2619,7 +2655,7 @@ This is a branched conversation. All prior messages in this conversation are par
 
   /**
    * Check if running in mini agent mode.
-   * Uses centralized detection for consistency with CodexAgent.
+   * Uses the centralized `systemPromptPreset` flag from BaseAgent.
    */
   isMiniAgent(): boolean {
     return this.config.systemPromptPreset === 'mini';
@@ -2935,7 +2971,7 @@ This is a branched conversation. All prior messages in this conversation are par
     const options = {
       ...getDefaultOptions(this.config.envOverrides),
       model,
-      // Reasoning-model outputs (Opus 4.7 extended thinking) can span multiple SDK-counted
+      // Reasoning-model outputs (Opus extended thinking) can span multiple SDK-counted
       // turns even with no tools exposed. Tool surface here is empty, so no tool-use loop risk.
       maxTurns: 10,
       systemPrompt: request.systemPrompt ?? 'Reply with ONLY the requested text. No explanation.',
