@@ -91,6 +91,7 @@ import {
   isSandboxNetworkGatedTool,
   extractSandboxGatedUrl,
   isHostAllowed,
+  safeExtractHost,
 } from '../../shared/src/agent/sandbox-config.ts';
 import { applySystemPromptOverride } from './system-prompt-override.ts';
 
@@ -818,10 +819,11 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
       } else if (isSandboxNetworkGatedTool(sdkToolName)) {
         const url = extractSandboxGatedUrl(sdkToolName, inputObj);
         if (url) {
+          const host = safeExtractHost(url);
           const allowedHosts = getSandboxedAllowedHosts();
-          if (!isHostAllowed(url, allowedHosts)) {
+          if (!isHostAllowed(host, allowedHosts)) {
             return makeErrorResult(
-              `Sandbox: network access to "${url}" is blocked. ` +
+              `Sandbox: network access to "${host ?? url}" is blocked. ` +
               `Allowed hosts: ${[...allowedHosts].join(', ') || 'none'}. ` +
               `To allow this host, add an API or MCP source for it to the workspace.`,
             );

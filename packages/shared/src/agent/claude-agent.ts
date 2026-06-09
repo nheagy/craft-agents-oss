@@ -6,6 +6,7 @@ import {
   getSandboxAllowedHosts,
   isPathInsideAllowedRoots,
   isHostAllowed,
+  safeExtractHost,
   extractSandboxGatedFilePath,
   extractSandboxGatedUrl,
   isSandboxNetworkGatedTool,
@@ -1185,15 +1186,16 @@ This session is using Claude's sandboxing:
               ) {
                 const url = extractSandboxGatedUrl(input.tool_name, toolInput);
                 if (url) {
+                  const host = safeExtractHost(url);
                   const allowedHosts = getSandboxAllowedHosts({
                     session: this.config.session,
                     workspaceRootPath: this.workspaceRootPath,
                     sdkCwd: resolvedSdkCwd,
                     allowedHosts: activeSourceHosts,
                   });
-                  if (!isHostAllowed(url, allowedHosts)) {
+                  if (!isHostAllowed(host, allowedHosts)) {
                     return blockWithReason(
-                      `Sandbox: network access to "${url}" is blocked. ` +
+                      `Sandbox: network access to "${host ?? url}" is blocked. ` +
                       `Allowed hosts: ${allowedHosts.join(', ')}. ` +
                       `To allow this host, add an API or MCP source for it to the workspace.`
                     );
